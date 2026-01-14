@@ -7,7 +7,11 @@ import torch
 import warnings
 from dotenv import load_dotenv
 import os
+import mediapipe as mp
+import base64
+from groq import Groq 
 
+load_dotenv()
 
 # --- Page Setup ---
 st.set_page_config(
@@ -28,7 +32,14 @@ st.sidebar.title("Controls")
 # @st.cache_resource keeps the model in memory so it doesn't reload every time
 @st.cache_resource
 def load_model():
-    return YOLO("yolo11n.pt")
+    model = YOLO("yolo11n.pt")
+    mp_hands = mp.solutions.hands
+    hands = mp_hands.Hands(
+        static_image_mode=False,
+        max_num_hands=2,
+        min_detection_confidence=0.5,
+    )
+    return model, hands
 
 # Function to pick the best available processor (Apple Silicon, NVIDIA GPU, or CPU)
 @st.cache_resource
@@ -42,13 +53,38 @@ def get_device():
 # Initialize model and move it to the correct device
 try:
     device = get_device()
-    model = load_model()
+    model, hands = load_model()
     model.to(device)
-    st.sidebar.success("YOLO Model Loaded!")
+    st.sidebar.success("Models Loaded!")
 except Exception as e:
     st.error(f"Error loading model: {e}")
 
+def predict_gender(frame):
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key: return "No API Key"
 
+    client = Groq(api_key=api_key)
+    _, buffer = cv2.imencode('.jpg', frame)
+    img_str = base64.b64encode(buffer).decode('utf-8')
+
+    try:
+        completion = client.chat.completions.create(
+            model="meta-llama/llama-4-scout-17b-16e-instruct",
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Predict gender. Return only 'Male' or 'Female'."},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_str}"}}
+
+                ]
+            }],
+            temperature=0.1,
+            max_tokens=10,
+        )
+        return completion.choices[0].message.content
+    except:
+        return "Error in prediction"
+    
 # --- Camera Controls ---
 # Create buttons to start and stop the camera
 start_button = st.button("Start Camera", type="primary")
@@ -67,11 +103,14 @@ if stop_button:
     
 # Create a valid empty space to hold the video feed
 frame_placeholder = st.empty()
+mp_drawing = mp.solutions.drawing_utils
 
 # --- Main Logic ---
 if st.session_state.camera_running:
     # 0 usually refers to the default webcam
     cap = cv2.VideoCapture(0)
+    gender_text = "Waiting..."
+    frame_count = 0
     
     if not cap.isOpened():
         st.error("Could not open camera.")
@@ -85,17 +124,31 @@ if st.session_state.camera_running:
             
             # Run the AI model on the current frame
             # verbose=False hides extra print outputs
-            results = model(frame, verbose=False)
+            results = model(frame, verbose=False, classes=[0])  # Class 0 is for 'person'
             
             # Draw boxes around detected objects
             annotated_frame = results[0].plot()
             
             # Convert color from BGR (OpenCV default) to RGB (Streamlit expects)
-            annotated_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            hand_results = hands.process(rgb_frame)
+
+            if hand_results.multi_hand_landmarks:
+                for landmarks in hand_results.multi_hand_landmarks:
+                    mp_drawing.draw_landmarks(
+                        annotated_frame,
+                        landmarks,
+                        mp.solutions.hands.HAND_CONNECTIONS
+                    )
+            if frame_count % 30 == 0:  # Predict
+                if len(results[0].boxes) > 0:
+                    gender_text = predict_gender(frame)
             
-            # Update the placeholder with the new image
-            frame_placeholder.image(annotated_frame, channels="RGB")
+            cv2.putText(annotated_frame, f"Gender: {gender_text}", (10, 50),
+                        cv2.FONT_HERSHEY_PLAIN, 4, (0, 0, 255), 5)
             
+            frame_placeholder.image(annotated_frame, channels="BGR")
+            frame_count += 1
             # Small pause to not overload the CPU
             time.sleep(0.01)
         
